@@ -19,9 +19,9 @@ use clock::{
 use log::{debug, error, info, warn};
 use mcap::{records::MessageHeader, WriteOptions};
 use signal_hook::{consts::signal::*, iterator::Signals};
-use sink::McapSink;
+use sink::{McapSink, TopicFormat};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::BufWriter,
     path::Path,
@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::{timeout, Duration as TokioDuration};
-use zenoh::{handlers::FifoChannelHandler, pubsub::Subscriber, sample::Sample, Session};
+use zenoh::{handlers::FifoChannelHandler, pubsub::Subscriber, sample::Sample, Session, Wait};
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -45,6 +45,56 @@ const SKEW_WARN_NS: u64 = 10 * NANOS_PER_SEC;
 
 /// A topic silent for this long is reported and the wait restarts.
 const IDLE_WARN_AFTER: Duration = Duration::from_secs(10);
+
+/// Most topics looked at after the recording started.
+const MAX_LATE_TOPICS: usize = 256;
+
+/// Zenoh encodings of JSON text.
+const JSON_ENCODINGS: [&str; 2] = ["application/json", "text/json"];
+
+/// Embedded message definitions keyed by `schemas/<pkg>/msg/<Type>.msg`.
+type Schemas = HashMap<&'static str, &'static str>;
+
+/// What the stream threads send to the writer.
+enum Record {
+    Message(MessageHeader, Vec<u8>),
+    /// A channel to add. The writer answers with its id, or `None` if the
+    /// channel could not be added.
+    Topic {
+        name: String,
+        format: TopicFormat,
+        reply: SyncSender<Option<u16>>,
+    },
+}
+
+/// The name a Zenoh encoding is recorded under: the media type of JSON text,
+/// otherwise the schema after the last `;`.
+fn encoding_name(encoding: &str) -> &str {
+    let media = encoding.split(';').next().unwrap_or_default();
+    if JSON_ENCODINGS.contains(&media) {
+        media
+    } else {
+        encoding.rsplit(';').next().unwrap_or_default()
+    }
+}
+
+/// How a topic with the encoding `name` is stored, or `None` when no
+/// definition is embedded for it.
+fn topic_format(schemas: &Schemas, name: &str) -> Option<TopicFormat> {
+    if JSON_ENCODINGS.contains(&name) {
+        return Some(TopicFormat::Json);
+    }
+    let definition = schemas.get(format!("schemas/{name}.msg").as_str())?;
+    Some(TopicFormat::Ros2 {
+        name: name.to_string(),
+        definition,
+    })
+}
+
+/// The interval between recorded frames of `topic`, when it is rate limited.
+fn frame_duration(cube_frame: Option<Duration>, topic: &str) -> Option<Duration> {
+    cube_frame.filter(|_| topic.ends_with("radar/cube"))
+}
 
 fn timestamp_nanos() -> u64 {
     nanos_since_epoch(SystemTime::now())
@@ -150,7 +200,7 @@ fn get_available_space(path: &Path) -> Result<u64> {
 /// shutdown if storage runs low. Returns the number of clock steps written.
 fn write_to_file(
     mut out: McapSink<BufWriter<fs::File>>,
-    rx: Receiver<(MessageHeader, Vec<u8>)>,
+    rx: Receiver<Record>,
     clock_rx: Receiver<ClockStep>,
     mut clock_fallback: Option<ClockTracker<SystemClock>>,
     file_path: &Path,
@@ -171,7 +221,21 @@ fn write_to_file(
 
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok((header, data)) => {
+            Ok(Record::Topic {
+                name,
+                format,
+                reply,
+            }) => {
+                let id = match out.add_topic(&name, &format) {
+                    Ok(id) => Some(id),
+                    Err(e) => {
+                        warn!("Not recording {name}: {e:#}");
+                        None
+                    }
+                };
+                let _ = reply.send(id);
+            }
+            Ok(Record::Message(header, data)) => {
                 write_clock_steps(&mut out)?;
                 if let Some(step) = clock_fallback
                     .as_mut()
@@ -235,26 +299,104 @@ fn write_to_file(
     }
 }
 
-struct TopicRecorder {
+/// Recording state of one topic.
+struct TopicStream {
     channel_id: u16,
+    frame_duration: Option<Duration>,
+    sequence: u32,
+    next_frame_time: Instant,
+    skew_warned: bool,
+}
+
+impl TopicStream {
+    fn new(channel_id: u16, frame_duration: Option<Duration>) -> Self {
+        Self {
+            channel_id,
+            frame_duration,
+            sequence: 0,
+            next_frame_time: Instant::now(),
+            skew_warned: false,
+        }
+    }
+
+    /// The header for a sample received at `now`, or `None` when the rate
+    /// limit drops it. `publish_time` is the sample's source stamp.
+    fn stamp(
+        &mut self,
+        topic: &str,
+        now: Instant,
+        log_time: u64,
+        publish_time: Option<u64>,
+    ) -> Option<MessageHeader> {
+        if let Some(interval) = self.frame_duration {
+            if now < self.next_frame_time {
+                return None;
+            }
+            self.next_frame_time += interval;
+            if self.next_frame_time < now {
+                self.next_frame_time = now + interval;
+            }
+        }
+
+        if let Some(publish_time) = publish_time {
+            if !self.skew_warned && publish_time_skewed(log_time, publish_time) {
+                warn!(
+                    "Timestamps for {topic}: publish time differs from receive time by {:.1}s (recorded unchanged)",
+                    log_time.abs_diff(publish_time) as f64 / NANOS_PER_SEC as f64
+                );
+                self.skew_warned = true;
+            }
+        }
+
+        if self.sequence == 0 {
+            if publish_time.is_none() {
+                info!(
+                    "Timestamps for {topic}: fallback to recorder receive time (missing or invalid source timestamp)"
+                );
+            } else {
+                info!("Timestamps for {topic}: source-stamped from Zenoh sample");
+            }
+        }
+
+        let header = MessageHeader {
+            channel_id: self.channel_id,
+            sequence: self.sequence,
+            log_time,
+            publish_time: publish_time.unwrap_or(log_time),
+        };
+        self.sequence += 1;
+        Some(header)
+    }
+
+    /// The record for `sample`, or `None` when the rate limit drops it.
+    fn record(&mut self, topic: &str, sample: &Sample) -> Option<Record> {
+        let header = self.stamp(
+            topic,
+            Instant::now(),
+            timestamp_nanos(),
+            sample_publish_nanos(sample),
+        )?;
+        Some(Record::Message(
+            header,
+            sample.payload().to_bytes().into_owned(),
+        ))
+    }
+}
+
+struct TopicRecorder {
+    stream: TopicStream,
     start: Instant,
     duration_secs: Option<u64>,
-    tx: SyncSender<(MessageHeader, Vec<u8>)>,
-    frame_duration: Option<Duration>,
+    tx: SyncSender<Record>,
 }
 
 /// Records messages from a single Zenoh topic to the MCAP writer channel.
-/// Optionally rate-limits frames when `frame_duration` is provided (used for radar cube).
 fn record_topic(
-    rec: TopicRecorder,
+    mut rec: TopicRecorder,
     subscriber: Subscriber<FifoChannelHandler<Sample>>,
     topic: &str,
     mut exit_signal: BusReader<i32>,
 ) {
-    let mut sequence = 0u32;
-    let mut next_frame_time = Instant::now();
-    let mut skew_warned = false;
-
     loop {
         if should_exit(&mut exit_signal) {
             debug!("Shutting down recorder for {topic}");
@@ -277,56 +419,128 @@ fn record_topic(
             }
         };
 
-        // Rate limiting for high-bandwidth topics (e.g. radar cube)
-        if let Some(interval) = rec.frame_duration {
-            let now = Instant::now();
-            if now < next_frame_time {
-                continue;
-            }
-            next_frame_time += interval;
-            if next_frame_time < now {
-                next_frame_time = now + interval;
-            }
-        }
-
-        let data = sample.payload().to_bytes().into_owned();
-        let log_time = timestamp_nanos();
-        let publish_time_opt = sample_publish_nanos(&sample);
-        let publish_time = publish_time_opt.unwrap_or(log_time);
-
-        if let Some(publish_time) = publish_time_opt {
-            if !skew_warned && publish_time_skewed(log_time, publish_time) {
-                warn!(
-                    "Timestamps for {topic}: publish time differs from receive time by {:.1}s (recorded unchanged)",
-                    log_time.abs_diff(publish_time) as f64 / NANOS_PER_SEC as f64
-                );
-                skew_warned = true;
-            }
-        }
-
-        if sequence == 0 {
-            if publish_time_opt.is_none() {
-                info!(
-                    "Timestamps for {topic}: fallback to recorder receive time (missing or invalid source timestamp)"
-                );
-            } else {
-                info!("Timestamps for {topic}: source-stamped from Zenoh sample");
-            }
-        }
-
-        let header = MessageHeader {
-            channel_id: rec.channel_id,
-            sequence,
-            log_time,
-            publish_time,
+        let Some(record) = rec.stream.record(topic, &sample) else {
+            continue;
         };
 
-        if rec.tx.send((header, data)).is_err() {
+        if rec.tx.send(record).is_err() {
             debug!("Writer channel closed, stopping {topic}");
             break;
         }
+    }
+}
 
-        sequence += 1;
+/// Topics first seen after the recording started.
+struct LateTopics {
+    schemas: Schemas,
+    strip_hostname: bool,
+    cube_frame: Option<Duration>,
+    /// Topics recorded by their own thread, and topics that cannot be recorded.
+    settled: HashSet<String>,
+    streams: HashMap<String, TopicStream>,
+    /// Number of topics that `stream` has looked at.
+    seen: usize,
+}
+
+impl LateTopics {
+    fn new(
+        schemas: Schemas,
+        strip_hostname: bool,
+        cube_frame: Option<Duration>,
+        settled: HashSet<String>,
+    ) -> Self {
+        Self {
+            schemas,
+            strip_hostname,
+            cube_frame,
+            settled,
+            streams: HashMap::new(),
+            seen: 0,
+        }
+    }
+
+    /// The stream of `topic`. Its channel is requested through `add` on the
+    /// first call, with the channel name and format, and `encoding` is only
+    /// read then. `None` for a settled topic, and for a new topic once
+    /// [`MAX_LATE_TOPICS`] have been looked at.
+    fn stream(
+        &mut self,
+        topic: &str,
+        encoding: impl FnOnce() -> String,
+        add: impl FnOnce(String, TopicFormat) -> Option<u16>,
+    ) -> Option<&mut TopicStream> {
+        if self.settled.contains(topic) {
+            return None;
+        }
+        if !self.streams.contains_key(topic) {
+            if self.seen >= MAX_LATE_TOPICS {
+                if self.seen == MAX_LATE_TOPICS {
+                    warn!("{MAX_LATE_TOPICS} topics started during the recording; ignoring further ones such as {topic}");
+                    self.seen += 1;
+                }
+                return None;
+            }
+            self.seen += 1;
+            let encoding = encoding();
+            let name = encoding_name(&encoding);
+            let channel_id = match topic_format(&self.schemas, name) {
+                Some(format) => add(mcap_topic(topic, self.strip_hostname), format),
+                None => {
+                    warn!("No schema for {topic} (encoding: {name}), skipping");
+                    None
+                }
+            };
+            let Some(channel_id) = channel_id else {
+                self.settled.insert(topic.to_string());
+                return None;
+            };
+            info!("Recording {topic} from its first sample (encoding: {name})");
+            let stream = TopicStream::new(channel_id, frame_duration(self.cube_frame, topic));
+            self.streams.insert(topic.to_string(), stream);
+        }
+        self.streams.get_mut(topic)
+    }
+}
+
+/// Records the topics that start publishing during the recording.
+fn record_late_topics(
+    mut late: LateTopics,
+    subscriber: Subscriber<FifoChannelHandler<Sample>>,
+    duration_secs: Option<u64>,
+    tx: SyncSender<Record>,
+    mut exit_signal: BusReader<i32>,
+) {
+    let start = Instant::now();
+    loop {
+        if should_exit(&mut exit_signal) || duration_reached(start.elapsed(), duration_secs) {
+            break;
+        }
+
+        let wait = receive_timeout(start.elapsed(), duration_secs);
+        let Ok(Some(sample)) = subscriber.recv_timeout(wait) else {
+            continue;
+        };
+
+        let topic = sample.key_expr().as_str();
+        let add = |name, format| {
+            let (reply, channel_id) = mpsc::sync_channel(1);
+            tx.send(Record::Topic {
+                name,
+                format,
+                reply,
+            })
+            .ok()?;
+            channel_id.recv().ok().flatten()
+        };
+        let Some(stream) = late.stream(topic, || sample.encoding().to_string(), add) else {
+            continue;
+        };
+        let Some(record) = stream.record(topic, &sample) else {
+            continue;
+        };
+        if tx.send(record).is_err() {
+            break;
+        }
     }
 }
 
@@ -430,14 +644,8 @@ async fn resolve_encoding(
 
     match subscriber.recv_timeout(Duration::from_secs(timeout_secs)) {
         Ok(Some(sample)) => {
-            let encoding = sample
-                .encoding()
-                .to_string()
-                .split(';')
-                .next_back()
-                .unwrap_or_default()
-                .to_string();
-            Ok(Some(encoding))
+            let encoding = sample.encoding().to_string();
+            Ok(Some(encoding_name(&encoding).to_string()))
         }
         Ok(None) => {
             warn!("Received empty sample from {topic}");
@@ -551,37 +759,17 @@ async fn run() -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let mut thread_handles = Vec::new();
 
+    let cube_frame = args
+        .cube_fps()
+        .map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)));
+
     for (topic, encoding) in &topic_encodings {
-        let schema_key = format!("schemas/{encoding}.msg");
-        let schema = match schemas.get(schema_key.as_str()) {
-            Some(schema) => schema,
-            None => {
-                warn!("No schema for {topic} (encoding: {encoding}), skipping");
-                continue;
-            }
+        let Some(format) = topic_format(&schemas, encoding) else {
+            warn!("No schema for {topic} (encoding: {encoding}), skipping");
+            continue;
         };
-
-        let schema_id = out
-            .writer()
-            .add_schema(encoding, "ros2msg", schema.as_bytes())
-            .with_context(|| format!("failed to add schema for {encoding}"))?;
-
-        let channel_id = out
-            .writer()
-            .add_channel(
-                schema_id,
-                &mcap_topic(topic, args.strip_hostname),
-                "cdr",
-                &BTreeMap::default(),
-            )
-            .with_context(|| format!("failed to add MCAP channel for {topic}"))?;
-
-        let frame_duration = if args.cube_fps.is_some() && topic.ends_with("radar/cube") {
-            args.cube_fps()
-                .map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)))
-        } else {
-            None
-        };
+        let channel_id = out.add_topic(&mcap_topic(topic, args.strip_hostname), &format)?;
+        let frame_duration = frame_duration(cube_frame, topic);
 
         let duration_secs = args.duration();
         let tx = tx.clone();
@@ -607,11 +795,10 @@ async fn run() -> Result<()> {
 
                 record_topic(
                     TopicRecorder {
-                        channel_id,
+                        stream: TopicStream::new(channel_id, frame_duration),
                         start,
                         duration_secs,
                         tx,
-                        frame_duration,
                     },
                     subscriber,
                     &topic,
@@ -619,6 +806,24 @@ async fn run() -> Result<()> {
                 );
             });
         }));
+    }
+
+    if requested_topics.is_empty() {
+        let late = LateTopics::new(
+            schemas,
+            args.strip_hostname,
+            cube_frame,
+            topic_encodings.keys().cloned().collect(),
+        );
+        let duration_secs = args.duration();
+        let tx = tx.clone();
+        let exit_signal = bus.lock().unwrap().add_rx();
+        match session.declare_subscriber("**").wait() {
+            Ok(subscriber) => thread_handles.push(std::thread::spawn(move || {
+                record_late_topics(late, subscriber, duration_secs, tx, exit_signal);
+            })),
+            Err(e) => error!("Topics that start later are not recorded: {e}"),
+        }
     }
 
     // Signal handler thread: first signal triggers graceful shutdown,
@@ -702,6 +907,20 @@ mod schema_registry_tests {
                 parts[1],
             );
         }
+    }
+
+    #[test]
+    fn includes_the_unstamped_command_schemas() {
+        let all = schemas::get_all();
+        for key in [
+            "schemas/geometry_msgs/msg/Twist.msg",
+            "schemas/std_msgs/msg/Bool.msg",
+            "schemas/std_msgs/msg/UInt8.msg",
+        ] {
+            assert!(all.contains_key(key), "missing schema bundle {key}");
+        }
+        let twist = all["schemas/geometry_msgs/msg/Twist.msg"];
+        assert!(twist.contains("MSG: geometry_msgs/Vector3"));
     }
 
     #[test]
@@ -848,5 +1067,240 @@ mod topic_tests {
     fn mcap_topic_single_segment() {
         assert_eq!(mcap_topic("imu", false), "/imu");
         assert_eq!(mcap_topic("imu", true), "/imu");
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn encoding_name_is_the_schema_after_the_media_type() {
+        assert_eq!(
+            encoding_name("application/cdr;nav_msgs/msg/Odometry"),
+            "nav_msgs/msg/Odometry"
+        );
+        assert_eq!(encoding_name("sensor_msgs/msg/Imu"), "sensor_msgs/msg/Imu");
+    }
+
+    #[test]
+    fn encoding_name_of_json_is_its_media_type() {
+        assert_eq!(encoding_name("application/json"), "application/json");
+        assert_eq!(
+            encoding_name("application/json;example/Status"),
+            "application/json"
+        );
+        assert_eq!(encoding_name("text/json"), "text/json");
+    }
+
+    #[test]
+    fn json_is_stored_as_json() {
+        let schemas = schemas::get_all();
+        assert_eq!(
+            topic_format(&schemas, "application/json"),
+            Some(TopicFormat::Json)
+        );
+        assert_eq!(topic_format(&schemas, "text/json"), Some(TopicFormat::Json));
+    }
+
+    #[test]
+    fn an_embedded_type_is_stored_with_its_definition() {
+        let schemas = schemas::get_all();
+        let format = topic_format(&schemas, "geometry_msgs/msg/Twist").expect("format");
+        assert_eq!(
+            format,
+            TopicFormat::Ros2 {
+                name: "geometry_msgs/msg/Twist".into(),
+                definition: schemas["schemas/geometry_msgs/msg/Twist.msg"],
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_type_has_no_format() {
+        let schemas = schemas::get_all();
+        assert_eq!(topic_format(&schemas, "example_msgs/msg/Unknown"), None);
+        assert_eq!(topic_format(&schemas, "application/octet-stream"), None);
+    }
+
+    #[test]
+    fn only_the_radar_cube_is_rate_limited() {
+        let frame = Some(Duration::from_millis(100));
+        assert_eq!(frame_duration(frame, "radar/cube"), frame);
+        assert_eq!(frame_duration(frame, "lidar/points"), None);
+        assert_eq!(frame_duration(None, "radar/cube"), None);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn headers_count_up_on_one_channel() {
+        let mut stream = TopicStream::new(7, None);
+        let now = Instant::now();
+        let first = stream.stamp("odom", now, 100, Some(90)).expect("header");
+        let second = stream.stamp("odom", now, 200, None).expect("header");
+        assert_eq!(
+            (first.channel_id, first.sequence, first.log_time),
+            (7, 0, 100)
+        );
+        assert_eq!(first.publish_time, 90);
+        assert_eq!((second.channel_id, second.sequence), (7, 1));
+        assert_eq!(second.publish_time, 200);
+    }
+
+    #[test]
+    fn a_rate_limit_drops_samples_inside_the_interval() {
+        let mut stream = TopicStream::new(1, Some(Duration::from_millis(100)));
+        let start = stream.next_frame_time;
+        assert!(stream.stamp("radar/cube", start, 1, None).is_some());
+        assert!(stream
+            .stamp("radar/cube", start + Duration::from_millis(40), 2, None)
+            .is_none());
+        let third = stream
+            .stamp("radar/cube", start + Duration::from_millis(100), 3, None)
+            .expect("header");
+        assert_eq!(third.sequence, 1);
+    }
+}
+
+#[cfg(test)]
+mod late_topic_tests {
+    use super::*;
+
+    fn late(settled: &[&str]) -> LateTopics {
+        LateTopics::new(
+            schemas::get_all(),
+            false,
+            None,
+            settled.iter().map(|t| t.to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn a_new_topic_gets_one_channel() {
+        let mut late = late(&["imu"]);
+        let mut added = Vec::new();
+        for _ in 0..3 {
+            let stream = late
+                .stream(
+                    "odom",
+                    || "application/cdr;nav_msgs/msg/Odometry".into(),
+                    |name, format| {
+                        added.push((name, format));
+                        Some(9)
+                    },
+                )
+                .expect("stream");
+            assert_eq!(stream.channel_id, 9);
+            stream.stamp("odom", Instant::now(), 1, None);
+        }
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].0, "/odom");
+        assert!(
+            matches!(&added[0].1, TopicFormat::Ros2 { name, .. } if name == "nav_msgs/msg/Odometry")
+        );
+        assert_eq!(late.streams["odom"].sequence, 3);
+    }
+
+    #[test]
+    fn a_json_topic_is_added_as_json() {
+        let mut late = late(&[]);
+        let mut format = None;
+        late.stream(
+            "status",
+            || "application/json".into(),
+            |_, f| {
+                format = Some(f);
+                Some(1)
+            },
+        )
+        .expect("stream");
+        assert_eq!(format, Some(TopicFormat::Json));
+    }
+
+    #[test]
+    fn a_settled_topic_is_left_alone() {
+        let mut late = late(&["imu"]);
+        let stream = late.stream(
+            "imu",
+            || panic!("encoding read for a settled topic"),
+            |_, _| panic!("channel requested for a settled topic"),
+        );
+        assert!(stream.is_none());
+    }
+
+    #[test]
+    fn a_topic_without_a_schema_is_tried_once() {
+        let mut late = late(&[]);
+        let mut reads = 0;
+        for _ in 0..2 {
+            let stream = late.stream(
+                "custom",
+                || {
+                    reads += 1;
+                    "application/cdr;example_msgs/msg/Unknown".into()
+                },
+                |_, _| panic!("channel requested without a schema"),
+            );
+            assert!(stream.is_none());
+        }
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn a_refused_channel_is_tried_once() {
+        let mut late = late(&[]);
+        let mut requests = 0;
+        for _ in 0..2 {
+            let stream = late.stream(
+                "status",
+                || "application/json".into(),
+                |_, _| {
+                    requests += 1;
+                    None
+                },
+            );
+            assert!(stream.is_none());
+        }
+        assert_eq!(requests, 1);
+    }
+
+    #[test]
+    fn the_hostname_is_stripped_from_a_late_channel() {
+        let mut late = late(&[]);
+        late.strip_hostname = true;
+        let mut channel = String::new();
+        late.stream(
+            "robot-1/odom",
+            || "application/cdr;nav_msgs/msg/Odometry".into(),
+            |name, _| {
+                channel = name;
+                Some(1)
+            },
+        );
+        assert_eq!(channel, "/odom");
+    }
+
+    #[test]
+    fn topics_past_the_limit_are_ignored() {
+        let mut late = late(&[]);
+        let mut requests = 0;
+        for i in 0..MAX_LATE_TOPICS + 20 {
+            late.stream(
+                &format!("topic/{i}"),
+                || "application/json".into(),
+                |_, _| {
+                    requests += 1;
+                    Some(1)
+                },
+            );
+        }
+        assert_eq!(requests, MAX_LATE_TOPICS);
+        assert_eq!(late.streams.len(), MAX_LATE_TOPICS);
+        assert!(late.settled.is_empty());
+        assert!(late.stream("topic/0", String::new, |_, _| None).is_some());
     }
 }
