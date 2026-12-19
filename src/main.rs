@@ -517,8 +517,13 @@ fn record_late_topics(
         }
 
         let wait = receive_timeout(start.elapsed(), duration_secs);
-        let Ok(Some(sample)) = subscriber.recv_timeout(wait) else {
-            continue;
+        let sample = match subscriber.recv_timeout(wait) {
+            Ok(Some(sample)) => sample,
+            Ok(None) => continue,
+            Err(e) => {
+                debug!("Subscription to topics that start later closed: {e}");
+                break;
+            }
         };
 
         let topic = sample.key_expr().as_str();
