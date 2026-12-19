@@ -10,7 +10,8 @@ EdgeFirst Recorder subscribes to Zenoh topics published by the EdgeFirst Percept
 
 ## Features
 
-- **Selective or Automatic Recording** - Specify individual topics or discover all active topics
+- **Selective or Automatic Recording** - Specify individual topics or discover all active topics, including those that start publishing during the recording
+- **JSON Topics** - Topics published as JSON text are recorded as schemaless JSON channels
 - **Embedded Schemas** - ROS 2 message definitions are bundled at compile time for self-describing MCAP files
 - **MCAP Compression** - Optional LZ4 or Zstd compression for smaller files
 - **Radar Cube Rate Limiting** - Configurable FPS cap for high-bandwidth radar cube data
@@ -27,11 +28,14 @@ The recorder includes schemas for the following message types:
 |---------|----------|
 | `edgefirst_msgs` | Box, CameraFrame, CostmapStatus, Date, Detect, LocalTime, Mask, Model, ModelInfo, PlannerStatus, RadarCube, RadarInfo, Tensor, TensorPlane, TensorStamped, Track, Vibration |
 | `sensor_msgs` | BatteryState, CameraInfo, CompressedImage, FluidPressure, Image, Imu, MagneticField, NavSatFix, NavSatStatus, PointCloud2, RelativeHumidity, Temperature, TimeReference |
-| `geometry_msgs` | AccelStamped, AccelWithCovarianceStamped, InertiaStamped, PointStamped, PolygonStamped, PoseArray, PoseStamped, PoseWithCovarianceStamped, QuaternionStamped, TransformStamped, TwistStamped, TwistWithCovarianceStamped, Vector3Stamped, WrenchStamped |
+| `geometry_msgs` | AccelStamped, AccelWithCovarianceStamped, InertiaStamped, PointStamped, PolygonStamped, PoseArray, PoseStamped, PoseWithCovarianceStamped, QuaternionStamped, TransformStamped, Twist, TwistStamped, TwistWithCovarianceStamped, Vector3Stamped, WrenchStamped |
 | `nav_msgs` | GridCells, MapMetaData, OccupancyGrid, Odometry, Path |
 | `mavros_msgs` | Altitude, EstimatorStatus, ExtendedState, GPSRAW, State, StatusText, SysStatus, TimesyncStatus, VfrHud |
 | `foxglove_msgs` | CompressedImage, CompressedVideo, ImageAnnotations |
+| `std_msgs` | Bool, UInt8 |
 | `visualization_msgs` | Marker |
+
+A topic whose Zenoh encoding is `application/json` or `text/json` is recorded as JSON text without a schema.
 
 ## Quick Start
 
@@ -112,7 +116,7 @@ Open the generated `.mcap` file in [Foxglove Studio](https://foxglove.dev/):
 | `--listen` | `LISTEN` | | Zenoh endpoints to listen on |
 | `--no-multicast-scouting` | `NO_MULTICAST_SCOUTING` | | Disable Zenoh multicast discovery |
 
-The recorder shares the device hostname as its Zenoh session namespace, so topic arguments are bare application keys (`camera/h264`, `radar/cube`). A leading `/` is stripped. On the wire those keys appear as `{hostname}/camera/h264`. When no topics are given, discovery records every key in that namespace.
+The recorder shares the device hostname as its Zenoh session namespace, so topic arguments are bare application keys (`camera/h264`, `radar/cube`). A leading `/` is stripped. On the wire those keys appear as `{hostname}/camera/h264`. When no topics are given, discovery records every key in that namespace, and a key that first appears during the recording is added from its first sample. With an explicit topic list, only the listed topics that publish during the discovery timeout are recorded.
 
 ## Output
 

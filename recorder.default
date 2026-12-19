@@ -46,7 +46,8 @@ COMPRESSION="lz4"
 # ---------------------------------------------------------------------------
 # Space-delimited list of Zenoh topics to record. When set, only these
 # specific topics are recorded. When empty, all active topics are discovered
-# and recorded automatically.
+# and recorded automatically, and a topic that starts publishing during the
+# recording is added from its first sample.
 # Example: TOPICS="camera/h264 radar/cube"
 TOPICS=""
 
