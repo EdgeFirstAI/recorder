@@ -181,7 +181,7 @@ At runtime, the recorder resolves each topic's encoding from the first received 
 
 ### Late Topics
 
-When no topics are given, a wildcard subscriber (`**`) stays open for the whole recording. A sample on a key that has no channel yet makes its thread ask the writer for one, over the same bounded channel that carries the messages, and wait for the channel id. That sample and every later one on the key are then written by this thread. Keys recorded by their own thread, and keys that have no schema, are ignored after the first look. At most 256 late keys are looked at in one recording; further ones are ignored with one warning. With an explicit topic list there is no wildcard subscriber.
+When no topics are given, a wildcard subscriber (`**`) is declared before the per-topic threads start and stays open for the whole recording. A sample on a key that has no channel yet makes its thread ask the writer for one, over the same bounded channel that carries the messages, and wait for the channel id. That sample, with the time it was received, and every later one on the key are then written by this thread. A channel that cannot be written ends the recording with the error, as a message that cannot be written does. Keys recorded by their own thread, and keys that have no schema, are ignored after the first look. At most 256 late keys are looked at in one recording; further ones are ignored with one warning. With an explicit topic list there is no wildcard subscriber.
 
 ### Adding a Topic / Schema
 

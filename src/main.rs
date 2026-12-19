@@ -23,7 +23,7 @@ use sink::{McapSink, TopicFormat};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::BufWriter,
+    io::{BufWriter, Seek, Write},
     path::Path,
     sync::{
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
@@ -58,12 +58,11 @@ type Schemas = HashMap<&'static str, &'static str>;
 /// What the stream threads send to the writer.
 enum Record {
     Message(MessageHeader, Vec<u8>),
-    /// A channel to add. The writer answers with its id, or `None` if the
-    /// channel could not be added.
+    /// A channel to add. The writer answers with its id.
     Topic {
         name: String,
         format: TopicFormat,
-        reply: SyncSender<Option<u16>>,
+        reply: SyncSender<u16>,
     },
 }
 
@@ -198,8 +197,8 @@ fn get_available_space(path: &Path) -> Result<u64> {
 /// Receives messages from all stream threads and clock steps from the clock
 /// watcher, and writes them to the MCAP file. Monitors disk space and triggers
 /// shutdown if storage runs low. Returns the number of clock steps written.
-fn write_to_file(
-    mut out: McapSink<BufWriter<fs::File>>,
+fn write_to_file<W: Write + Seek>(
+    mut out: McapSink<W>,
     rx: Receiver<Record>,
     clock_rx: Receiver<ClockStep>,
     mut clock_fallback: Option<ClockTracker<SystemClock>>,
@@ -226,13 +225,7 @@ fn write_to_file(
                 format,
                 reply,
             }) => {
-                let id = match out.add_topic(&name, &format) {
-                    Ok(id) => Some(id),
-                    Err(e) => {
-                        warn!("Not recording {name}: {e:#}");
-                        None
-                    }
-                };
+                let id = out.add_topic(&name, &format)?;
                 let _ = reply.send(id);
             }
             Ok(Record::Message(header, data)) => {
@@ -295,6 +288,23 @@ fn write_to_file(
                 out.finish()?;
                 return Ok(steps);
             }
+        }
+    }
+}
+
+/// When a sample was received.
+#[derive(Clone, Copy)]
+struct Received {
+    at: Instant,
+    /// Nanoseconds of system time since the UNIX epoch.
+    log_time: u64,
+}
+
+impl Received {
+    fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            log_time: timestamp_nanos(),
         }
     }
 }
@@ -368,12 +378,13 @@ impl TopicStream {
         Some(header)
     }
 
-    /// The record for `sample`, or `None` when the rate limit drops it.
-    fn record(&mut self, topic: &str, sample: &Sample) -> Option<Record> {
+    /// The record for `sample`, received at `received`, or `None` when the
+    /// rate limit drops it.
+    fn record(&mut self, topic: &str, sample: &Sample, received: Received) -> Option<Record> {
         let header = self.stamp(
             topic,
-            Instant::now(),
-            timestamp_nanos(),
+            received.at,
+            received.log_time,
             sample_publish_nanos(sample),
         )?;
         Some(Record::Message(
@@ -419,7 +430,7 @@ fn record_topic(
             }
         };
 
-        let Some(record) = rec.stream.record(topic, &sample) else {
+        let Some(record) = rec.stream.record(topic, &sample, Received::now()) else {
             continue;
         };
 
@@ -525,6 +536,7 @@ fn record_late_topics(
                 break;
             }
         };
+        let received = Received::now();
 
         let topic = sample.key_expr().as_str();
         let add = |name, format| {
@@ -535,12 +547,12 @@ fn record_late_topics(
                 reply,
             })
             .ok()?;
-            channel_id.recv().ok().flatten()
+            channel_id.recv().ok()
         };
         let Some(stream) = late.stream(topic, || sample.encoding().to_string(), add) else {
             continue;
         };
-        let Some(record) = stream.record(topic, &sample) else {
+        let Some(record) = stream.record(topic, &sample, received) else {
             continue;
         };
         if tx.send(record).is_err() {
@@ -768,6 +780,14 @@ async fn run() -> Result<()> {
         .cube_fps()
         .map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)));
 
+    let late_subscriber = requested_topics.is_empty().then(|| {
+        session
+            .declare_subscriber("**")
+            .wait()
+            .inspect_err(|e| error!("Topics that start later are not recorded: {e}"))
+            .ok()
+    });
+
     for (topic, encoding) in &topic_encodings {
         let Some(format) = topic_format(&schemas, encoding) else {
             warn!("No schema for {topic} (encoding: {encoding}), skipping");
@@ -813,7 +833,7 @@ async fn run() -> Result<()> {
         }));
     }
 
-    if requested_topics.is_empty() {
+    if let Some(subscriber) = late_subscriber.flatten() {
         let late = LateTopics::new(
             schemas,
             args.strip_hostname,
@@ -823,12 +843,9 @@ async fn run() -> Result<()> {
         let duration_secs = args.duration();
         let tx = tx.clone();
         let exit_signal = bus.lock().unwrap().add_rx();
-        match session.declare_subscriber("**").wait() {
-            Ok(subscriber) => thread_handles.push(std::thread::spawn(move || {
-                record_late_topics(late, subscriber, duration_secs, tx, exit_signal);
-            })),
-            Err(e) => error!("Topics that start later are not recorded: {e}"),
-        }
+        thread_handles.push(std::thread::spawn(move || {
+            record_late_topics(late, subscriber, duration_secs, tx, exit_signal);
+        }));
     }
 
     // Signal handler thread: first signal triggers graceful shutdown,
@@ -1138,8 +1155,92 @@ mod format_tests {
 }
 
 #[cfg(test)]
+mod writer_tests {
+    use super::*;
+    use std::{
+        io::{Cursor, SeekFrom},
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    /// Writes to memory until `full` is set, then fails every write.
+    struct Disk {
+        inner: Cursor<Vec<u8>>,
+        full: Arc<AtomicBool>,
+    }
+
+    impl Write for Disk {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.full.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("full"));
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Disk {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_channel_that_cannot_be_written_ends_the_recording() {
+        let full = Arc::new(AtomicBool::new(false));
+        let disk = Disk {
+            inner: Cursor::new(Vec::new()),
+            full: Arc::clone(&full),
+        };
+        let out = McapSink::new(WriteOptions::new().use_chunks(false).create(disk).unwrap());
+        full.store(true, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (_clock_tx, clock_rx) = mpsc::channel();
+        let bus = Arc::new(Mutex::new(Bus::new(1)));
+        let writer = std::thread::spawn(move || {
+            write_to_file(out, rx, clock_rx, None, Path::new("unused"), bus)
+        });
+        let (reply, channel_id) = mpsc::sync_channel(1);
+        let format = TopicFormat::Ros2 {
+            name: "std_msgs/msg/Bool".into(),
+            definition: "bool data\n",
+        };
+        let request = Record::Topic {
+            name: "/safety_stop".into(),
+            format,
+            reply,
+        };
+        tx.send(request).unwrap();
+        assert!(channel_id.recv().is_err());
+        assert!(writer.join().unwrap().is_err());
+    }
+}
+
+#[cfg(test)]
 mod stream_tests {
     use super::*;
+    use zenoh::{key_expr::OwnedKeyExpr, sample::SampleBuilder};
+
+    #[test]
+    fn a_record_carries_the_time_its_sample_was_received() {
+        let mut stream = TopicStream::new(7, None);
+        let key = OwnedKeyExpr::new("cmd_vel").unwrap();
+        let sample: Sample = SampleBuilder::put(key, vec![1u8, 2]).into();
+        let received = Received {
+            at: Instant::now(),
+            log_time: 42,
+        };
+        std::thread::sleep(Duration::from_millis(2));
+        let Some(Record::Message(header, data)) = stream.record("cmd_vel", &sample, received)
+        else {
+            panic!("no record");
+        };
+        assert_eq!(header.log_time, 42);
+        assert_eq!(header.publish_time, 42);
+        assert_eq!(data, [1, 2]);
+    }
 
     #[test]
     fn headers_count_up_on_one_channel() {
