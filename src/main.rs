@@ -949,10 +949,123 @@ mod schema_registry_tests {
     fn includes_the_navigation_status_schemas() {
         let all = schemas::get_all();
         for key in [
+            "schemas/edgefirst_msgs/msg/ControllerStatus.msg",
             "schemas/edgefirst_msgs/msg/CostmapStatus.msg",
             "schemas/edgefirst_msgs/msg/PlannerStatus.msg",
         ] {
             assert!(all.contains_key(key), "missing schema bundle {key}");
+        }
+    }
+
+    const PRIMITIVES: [&str; 15] = [
+        "bool", "byte", "char", "float32", "float64", "int8", "uint8", "int16", "uint16", "int32",
+        "uint32", "int64", "uint64", "string", "wstring",
+    ];
+
+    const CONTROLLER_STATUS: &str = "schemas/edgefirst_msgs/msg/ControllerStatus.msg";
+    const COSTMAP_STATUS: &str = "schemas/edgefirst_msgs/msg/CostmapStatus.msg";
+    const PLANNER_STATUS: &str = "schemas/edgefirst_msgs/msg/PlannerStatus.msg";
+
+    /// The definitions of a bundle as `(pkg/Type, lines)`, the top-level one
+    /// first.
+    fn definitions(key: &str, bundle: &'static str) -> Vec<(String, Vec<&'static str>)> {
+        let top = key
+            .strip_prefix("schemas/")
+            .and_then(|k| k.strip_suffix(".msg"))
+            .expect("bundle key")
+            .replacen("/msg/", "/", 1);
+        let mut out = vec![(top, Vec::new())];
+        let mut lines = bundle.lines();
+        while let Some(line) = lines.next() {
+            if line.len() >= 3 && line.bytes().all(|b| b == b'=') {
+                let name = lines
+                    .next()
+                    .and_then(|l| l.strip_prefix("MSG: "))
+                    .expect("a MSG line after a separator");
+                out.push((name.trim().to_string(), Vec::new()));
+            } else if let Some((_, body)) = out.last_mut() {
+                body.push(line);
+            }
+        }
+        out
+    }
+
+    /// The `pkg/Type` names of the non-primitive field types of a definition
+    /// in `package`.
+    fn nested_types(package: &str, lines: &[&str]) -> Vec<String> {
+        lines
+            .iter()
+            .filter_map(|line| {
+                let code = line.split('#').next().unwrap_or_default();
+                let field_type = code.split_whitespace().next()?;
+                let base = field_type.split('[').next().unwrap_or_default();
+                let base = base.split("<=").next().unwrap_or_default();
+                if PRIMITIVES.contains(&base) {
+                    return None;
+                }
+                Some(match base.split('/').collect::<Vec<_>>()[..] {
+                    [name] => format!("{package}/{name}"),
+                    [pkg, name] | [pkg, "msg", name] => format!("{pkg}/{name}"),
+                    _ => panic!("unexpected field type {field_type}"),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn navigation_status_bundles_define_each_dependency_once() {
+        let all = schemas::get_all();
+        let controller = [
+            "builtin_interfaces/Time",
+            "edgefirst_msgs/Reason",
+            "geometry_msgs/Point",
+            "geometry_msgs/Twist",
+            "geometry_msgs/Vector3",
+            "std_msgs/Header",
+        ];
+        let costmap = [
+            "builtin_interfaces/Time",
+            "edgefirst_msgs/Reason",
+            "geometry_msgs/Point",
+            "std_msgs/Header",
+        ];
+        let planner = [
+            "builtin_interfaces/Time",
+            "edgefirst_msgs/Reason",
+            "edgefirst_msgs/Target",
+            "geometry_msgs/Point",
+            "geometry_msgs/Vector3",
+            "std_msgs/Header",
+        ];
+        for (key, expected) in [
+            (CONTROLLER_STATUS, &controller[..]),
+            (COSTMAP_STATUS, &costmap[..]),
+            (PLANNER_STATUS, &planner[..]),
+        ] {
+            let mut defined: Vec<String> = definitions(key, all[key])
+                .into_iter()
+                .skip(1)
+                .map(|(name, _)| name)
+                .collect();
+            defined.sort();
+            assert_eq!(defined, expected, "dependencies defined in {key}");
+        }
+    }
+
+    #[test]
+    fn navigation_status_bundles_define_the_field_types_they_name() {
+        let all = schemas::get_all();
+        for key in [CONTROLLER_STATUS, COSTMAP_STATUS, PLANNER_STATUS] {
+            let definitions = definitions(key, all[key]);
+            for (name, lines) in &definitions {
+                let package = name.split('/').next().unwrap_or_default();
+                for nested in nested_types(package, lines) {
+                    assert!(
+                        definitions.iter().skip(1).any(|(n, _)| *n == nested),
+                        "{nested}, named in {name}, is not defined in {key}"
+                    );
+                }
+            }
         }
     }
 
