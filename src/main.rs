@@ -949,6 +949,7 @@ mod schema_registry_tests {
     fn includes_the_navigation_status_schemas() {
         let all = schemas::get_all();
         for key in [
+            "schemas/edgefirst_msgs/msg/ControllerStatus.msg",
             "schemas/edgefirst_msgs/msg/CostmapStatus.msg",
             "schemas/edgefirst_msgs/msg/PlannerStatus.msg",
         ] {
@@ -961,6 +962,7 @@ mod schema_registry_tests {
         "uint32", "int64", "uint64", "string", "wstring",
     ];
 
+    const CONTROLLER_STATUS: &str = "schemas/edgefirst_msgs/msg/ControllerStatus.msg";
     const COSTMAP_STATUS: &str = "schemas/edgefirst_msgs/msg/CostmapStatus.msg";
     const PLANNER_STATUS: &str = "schemas/edgefirst_msgs/msg/PlannerStatus.msg";
 
@@ -1013,6 +1015,14 @@ mod schema_registry_tests {
     #[test]
     fn navigation_status_bundles_define_each_dependency_once() {
         let all = schemas::get_all();
+        let controller = [
+            "builtin_interfaces/Time",
+            "edgefirst_msgs/Reason",
+            "geometry_msgs/Point",
+            "geometry_msgs/Twist",
+            "geometry_msgs/Vector3",
+            "std_msgs/Header",
+        ];
         let costmap = [
             "builtin_interfaces/Time",
             "edgefirst_msgs/Reason",
@@ -1028,6 +1038,7 @@ mod schema_registry_tests {
             "std_msgs/Header",
         ];
         for (key, expected) in [
+            (CONTROLLER_STATUS, &controller[..]),
             (COSTMAP_STATUS, &costmap[..]),
             (PLANNER_STATUS, &planner[..]),
         ] {
@@ -1044,7 +1055,7 @@ mod schema_registry_tests {
     #[test]
     fn navigation_status_bundles_define_the_field_types_they_name() {
         let all = schemas::get_all();
-        for key in [COSTMAP_STATUS, PLANNER_STATUS] {
+        for key in [CONTROLLER_STATUS, COSTMAP_STATUS, PLANNER_STATUS] {
             let definitions = definitions(key, all[key]);
             for (name, lines) in &definitions {
                 let package = name.split('/').next().unwrap_or_default();

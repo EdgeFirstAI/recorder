@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Bundled schema for `edgefirst_msgs/ControllerStatus`, so the navigation controller's `controller/status` topic is recorded.
 - Bundled schemas for `edgefirst_msgs/CostmapStatus` and `edgefirst_msgs/PlannerStatus`, with the `edgefirst_msgs/Reason` and `edgefirst_msgs/Target` definitions they hold, so the navigation services' `costmap/status` and `planner/status` topics are recorded. Without them the recorder skipped both topics. The definitions are those of the layout that carries reasons: both topics from services that publish the earlier layout are recorded under these definitions and cannot be decoded with them, so the navigation services have to be updated to that layout together with the recorder.
 - Topics published as JSON text (Zenoh encoding `application/json` or `text/json`) are recorded on a channel with the `json` message encoding and no schema. They were skipped before.
 - Bundled schemas for `geometry_msgs/Twist`, `std_msgs/Bool` and `std_msgs/UInt8`, so unstamped velocity commands and stop and enable signals are recorded.
