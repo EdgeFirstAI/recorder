@@ -39,7 +39,7 @@ graph LR
 
 ## Threading Model
 
-The recorder uses a hybrid async/threaded architecture. The main thread runs a Tokio runtime for Zenoh session setup and topic discovery. Each topic is then recorded on a dedicated OS thread with its own single-threaded Tokio runtime for the Zenoh subscriber.
+The recorder uses a hybrid async/threaded architecture. The main thread runs a Tokio runtime for Zenoh session setup and topic discovery. Each topic is then recorded on a dedicated OS thread with its own single-threaded Tokio runtime for the Zenoh subscriber. When all topics are recorded, one more thread holds a wildcard subscriber and records the topics that start publishing later.
 
 ```mermaid
 graph TB
@@ -177,7 +177,11 @@ flowchart LR
     LOOKUP --> MCAP["MCAP Schema<br/>Registration"]
 ```
 
-At runtime, the recorder resolves each topic's encoding from the first received Zenoh sample, looks up the corresponding `.msg` schema, and registers it with the MCAP writer. Topics without a matching schema are skipped.
+At runtime, the recorder resolves each topic's encoding from the first received Zenoh sample, looks up the corresponding `.msg` schema, and registers it with the MCAP writer. A topic whose encoding is `application/json` or `text/json` gets a channel with the `json` message encoding and no schema. Other topics without a matching schema are skipped.
+
+### Late Topics
+
+When no topics are given, a wildcard subscriber (`**`) is declared before the per-topic threads start and stays open for the whole recording. A sample on a key that has no channel yet makes its thread ask the writer for one, over the same bounded channel that carries the messages, and wait for the channel id. That sample, with the time it was received, and every later one on the key are then written by this thread. A channel that cannot be written ends the recording with the error, as a message that cannot be written does. Keys recorded by their own thread, and keys that have no schema, are ignored after the first look. At most 256 late keys are looked at in one recording; further ones are ignored with one warning. With an explicit topic list there is no wildcard subscriber.
 
 ### Adding a Topic / Schema
 
@@ -267,6 +271,7 @@ A file holds one `clock_step` record per step, all with the same name. Readers s
 | **`SyncSender` not `Sender`** | Bounded channel for backpressure; blocks producer if writer falls behind |
 | **One file per recording across clock steps** | A step is marked with `clock_step` metadata, never split, so a recording stays one artifact and consumers segment it |
 | **`timerfd` for clock steps** | Event-driven, no polling; the same kernel mechanism systemd uses to notice time changes |
+| **Channel requests on the message channel** | The writer owns the MCAP file, so a late topic's channel is added in order with the messages and without a lock |
 | **Separate channel for clock steps** | The watcher never keeps the message channel open, so shutdown still completes when all topic threads exit |
 
 ---

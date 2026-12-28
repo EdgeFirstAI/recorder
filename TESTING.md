@@ -227,8 +227,8 @@ Manual Foxglove verification is performed before each release using the workflow
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | No topics discovered | Zenoh publishers not running | Start the EdgeFirst Perception stack |
-| Topic skipped: no data | Publisher started after discovery timeout | Increase `--timeout` or specify topics explicitly |
-| Topic skipped: no schema | Unknown message encoding | Add the `.msg` schema — see [ARCHITECTURE.md § Adding a Topic / Schema](ARCHITECTURE.md#adding-a-topic--schema) |
+| Topic skipped: no data | With an explicit topic list, the publisher started after the discovery timeout | Increase `--timeout`, or record all topics so the topic is added when it starts |
+| Topic skipped: no schema | Unknown message encoding that is not JSON | Add the `.msg` schema — see [ARCHITECTURE.md § Adding a Topic / Schema](ARCHITECTURE.md#adding-a-topic--schema) |
 | MCAP won't open in Foxglove | File not finalized (crash/kill -9) | Re-record; use SIGINT for clean shutdown |
 | Large file size | Uncompressed radar cube data | Use `--compression zstd` and `--cube-fps 5` |
 | Low storage shutdown | Disk filling during recording | Free disk space or use `STORAGE` to point to larger volume |

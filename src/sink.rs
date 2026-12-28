@@ -34,6 +34,18 @@ const CLOCK_STEP_SCHEMA: &str = r#"{
   "required": ["log_time_before", "log_time_after", "step_ns", "monotonic_ns", "detection"]
 }"#;
 
+/// How the samples of a topic are stored in the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicFormat {
+    /// CDR messages described by a ROS 2 message definition.
+    Ros2 {
+        name: String,
+        definition: &'static str,
+    },
+    /// JSON text stored without a schema.
+    Json,
+}
+
 /// Wraps the MCAP writer so clock records are written consistently.
 pub struct McapSink<W: Write + Seek> {
     out: Writer<W>,
@@ -50,8 +62,21 @@ impl<W: Write + Seek> McapSink<W> {
         }
     }
 
-    pub fn writer(&mut self) -> &mut Writer<W> {
-        &mut self.out
+    /// Adds a channel for `topic` and returns its id.
+    pub fn add_topic(&mut self, topic: &str, format: &TopicFormat) -> Result<u16> {
+        let (schema_id, message_encoding) = match format {
+            TopicFormat::Ros2 { name, definition } => {
+                let id = self
+                    .out
+                    .add_schema(name, "ros2msg", definition.as_bytes())
+                    .with_context(|| format!("failed to add schema for {name}"))?;
+                (id, "cdr")
+            }
+            TopicFormat::Json => (0, "json"),
+        };
+        self.out
+            .add_channel(schema_id, topic, message_encoding, &BTreeMap::new())
+            .with_context(|| format!("failed to add MCAP channel for {topic}"))
     }
 
     pub fn write_metadata(&mut self, metadata: &Metadata) -> Result<()> {
@@ -147,14 +172,11 @@ mod tests {
         let out = WriteOptions::new().create(Cursor::new(Vec::new())).unwrap();
         let mut sink = McapSink::new(out);
         sink.write_metadata(&sync_record()).unwrap();
-        let schema = sink
-            .writer()
-            .add_schema("std_msgs/msg/Header", "ros2msg", b"")
-            .unwrap();
-        let channel = sink
-            .writer()
-            .add_channel(schema, "/imu", "cdr", &BTreeMap::new())
-            .unwrap();
+        let format = TopicFormat::Ros2 {
+            name: "std_msgs/msg/Header".into(),
+            definition: "",
+        };
+        let channel = sink.add_topic("/imu", &format).unwrap();
         let mut sequence = 0u32;
         let mut message = |sink: &mut McapSink<Cursor<Vec<u8>>>| {
             let header = MessageHeader {
@@ -252,5 +274,70 @@ mod tests {
                 })
                 .collect();
         assert_eq!(names, ["clock_sync", "clock_step"]);
+    }
+
+    fn message(sink: &mut McapSink<Cursor<Vec<u8>>>, channel_id: u16, data: &[u8]) {
+        let header = MessageHeader {
+            channel_id,
+            sequence: 0,
+            log_time: 5,
+            publish_time: 5,
+        };
+        sink.write_message(&header, data).unwrap();
+    }
+
+    #[test]
+    fn json_topic_is_stored_without_a_schema() {
+        let out = WriteOptions::new().create(Cursor::new(Vec::new())).unwrap();
+        let mut sink = McapSink::new(out);
+        let channel = sink.add_topic("/status", &TopicFormat::Json).unwrap();
+        message(&mut sink, channel, br#"{"mode":"AUTO"}"#);
+        let buf = sink.finish().unwrap().into_inner();
+
+        let messages: Vec<_> = MessageStream::new(&buf)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].channel.topic, "/status");
+        assert_eq!(messages[0].channel.message_encoding, "json");
+        assert!(messages[0].channel.schema.is_none());
+        assert_eq!(&messages[0].data[..], br#"{"mode":"AUTO"}"#);
+    }
+
+    #[test]
+    fn ros2_topic_carries_its_definition() {
+        let out = WriteOptions::new().create(Cursor::new(Vec::new())).unwrap();
+        let mut sink = McapSink::new(out);
+        let format = TopicFormat::Ros2 {
+            name: "std_msgs/msg/Bool".into(),
+            definition: "bool data\n",
+        };
+        let channel = sink.add_topic("/safety_stop", &format).unwrap();
+        message(&mut sink, channel, &[0, 1, 0, 0, 1]);
+        let buf = sink.finish().unwrap().into_inner();
+
+        let messages: Vec<_> = MessageStream::new(&buf)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(messages[0].channel.message_encoding, "cdr");
+        let schema = messages[0].channel.schema.as_ref().expect("schema");
+        assert_eq!(schema.name, "std_msgs/msg/Bool");
+        assert_eq!(schema.encoding, "ros2msg");
+        assert_eq!(&schema.data[..], b"bool data\n");
+    }
+
+    #[test]
+    fn topics_of_one_type_share_no_channel() {
+        let out = WriteOptions::new().create(Cursor::new(Vec::new())).unwrap();
+        let mut sink = McapSink::new(out);
+        let format = TopicFormat::Ros2 {
+            name: "std_msgs/msg/Bool".into(),
+            definition: "bool data\n",
+        };
+        let first = sink.add_topic("/safety_stop", &format).unwrap();
+        let second = sink.add_topic("/follow/enable", &format).unwrap();
+        assert_ne!(first, second);
     }
 }
