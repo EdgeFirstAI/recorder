@@ -705,6 +705,17 @@ mod schema_registry_tests {
     }
 
     #[test]
+    fn includes_the_navigation_status_schemas() {
+        let all = schemas::get_all();
+        for key in [
+            "schemas/edgefirst_msgs/msg/CostmapStatus.msg",
+            "schemas/edgefirst_msgs/msg/PlannerStatus.msg",
+        ] {
+            assert!(all.contains_key(key), "missing schema bundle {key}");
+        }
+    }
+
+    #[test]
     fn includes_edgeai_1389_schema_refresh_set() {
         let all = schemas::get_all();
         for key in [
