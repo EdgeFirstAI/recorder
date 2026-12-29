@@ -1,6 +1,7 @@
 // Copyright 2025 Au-Zone Technologies Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use anyhow::{anyhow, Context};
 use clap::{CommandFactory, Parser, ValueEnum};
 use serde_json::json;
 use zenoh::config::{Config, WhatAmI};
@@ -127,7 +128,7 @@ pub struct Args {
     #[arg(long, env = "LISTEN")]
     pub listen: Vec<String>,
 
-    /// Strip the hostname prefix from MCAP channel topics
+    /// Has no effect: topics are always stored without the hostname
     #[arg(long, env = "STRIP_HOSTNAME")]
     pub strip_hostname: bool,
 
@@ -166,6 +167,17 @@ fn zenoh_namespace_from(raw: impl Into<String>) -> String {
     } else {
         raw
     }
+}
+
+/// The namespace a session opened with `config` uses.
+///
+/// # Errors
+/// Returns an error when `config` has no namespace.
+pub fn session_namespace(config: &Config) -> anyhow::Result<String> {
+    let namespace = config
+        .get_json("namespace")
+        .map_err(|e| anyhow!("failed to read the Zenoh namespace: {e}"))?;
+    serde_json::from_str(&namespace).context("the Zenoh namespace is not set")
 }
 
 impl From<Args> for Config {
@@ -413,6 +425,14 @@ mod tests {
             .expect("namespace should be set in config");
         assert!(!ns.is_empty(), "namespace should be non-empty");
         assert!(!ns.contains('/'), "namespace must not contain '/'");
+    }
+
+    #[test]
+    fn session_namespace_reads_the_configured_namespace() {
+        let mut cfg = Config::from(Args::parse_from(["test"]));
+        assert_eq!(session_namespace(&cfg).unwrap(), zenoh_namespace());
+        cfg.insert_json5("namespace", r#""localhost""#).unwrap();
+        assert_eq!(session_namespace(&cfg).unwrap(), "localhost");
     }
 
     #[test]

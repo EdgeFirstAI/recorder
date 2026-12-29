@@ -1,7 +1,7 @@
 // Copyright 2026 Au-Zone Technologies Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! MCAP output: recorded messages plus clock-state records.
+//! MCAP output: recorded messages plus clock-state and host records.
 
 use crate::clock::ClockStep;
 use anyhow::{Context, Result};
@@ -33,6 +33,21 @@ const CLOCK_STEP_SCHEMA: &str = r#"{
   },
   "required": ["log_time_before", "log_time_after", "step_ns", "monotonic_ns", "detection"]
 }"#;
+
+/// Name of the MCAP Metadata record that identifies the recording system.
+const RECORDING_HOST_METADATA: &str = "recording_host";
+
+/// Builds the `recording_host` record for a file whose topics are stored
+/// without `hostname`.
+pub fn recording_host(hostname: &str) -> Metadata {
+    Metadata {
+        name: RECORDING_HOST_METADATA.to_string(),
+        metadata: BTreeMap::from([
+            ("hostname".to_string(), hostname.to_string()),
+            ("topic_prefix".to_string(), String::new()),
+        ]),
+    }
+}
 
 /// How the samples of a topic are stored in the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +227,19 @@ mod tests {
             *counts.entry(m.unwrap().channel.topic.clone()).or_default() += 1;
         }
         counts
+    }
+
+    #[test]
+    fn recording_host_holds_the_hostname_and_an_empty_topic_prefix() {
+        let host = recording_host("robot-1");
+        assert_eq!(host.name, "recording_host");
+        assert_eq!(
+            host.metadata,
+            BTreeMap::from([
+                ("hostname".to_string(), "robot-1".to_string()),
+                ("topic_prefix".to_string(), String::new()),
+            ])
+        );
     }
 
     #[test]

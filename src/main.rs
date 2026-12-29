@@ -444,7 +444,6 @@ fn record_topic(
 /// Topics first seen after the recording started.
 struct LateTopics {
     schemas: Schemas,
-    strip_hostname: bool,
     cube_frame: Option<Duration>,
     /// Topics recorded by their own thread, and topics that cannot be recorded.
     settled: HashSet<String>,
@@ -454,15 +453,9 @@ struct LateTopics {
 }
 
 impl LateTopics {
-    fn new(
-        schemas: Schemas,
-        strip_hostname: bool,
-        cube_frame: Option<Duration>,
-        settled: HashSet<String>,
-    ) -> Self {
+    fn new(schemas: Schemas, cube_frame: Option<Duration>, settled: HashSet<String>) -> Self {
         Self {
             schemas,
-            strip_hostname,
             cube_frame,
             settled,
             streams: HashMap::new(),
@@ -495,7 +488,7 @@ impl LateTopics {
             let encoding = encoding();
             let name = encoding_name(&encoding);
             let channel_id = match topic_format(&self.schemas, name) {
-                Some(format) => add(mcap_topic(topic, self.strip_hostname), format),
+                Some(format) => add(mcap_topic(topic), format),
                 None => {
                     warn!("No schema for {topic} (encoding: {name}), skipping");
                     None
@@ -600,18 +593,8 @@ fn normalize_topic(topic: &str) -> String {
 }
 
 /// Derives the MCAP channel topic from a Zenoh key expression.
-///
-/// When `strip_hostname` is true, removes the first path segment (the
-/// publisher hostname) so that channel names are host-independent.
-fn mcap_topic(topic: &str, strip_hostname: bool) -> String {
-    if strip_hostname {
-        match topic.find('/') {
-            Some(idx) => topic[idx..].to_string(),
-            None => format!("/{topic}"),
-        }
-    } else {
-        format!("/{topic}")
-    }
+fn mcap_topic(topic: &str) -> String {
+    format!("/{topic}")
 }
 
 async fn discover_topics(session: &Session, timeout_secs: u64) -> Result<Vec<String>> {
@@ -690,9 +673,14 @@ async fn run() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args = Args::parse();
+    if args.strip_hostname {
+        warn!("--strip-hostname (STRIP_HOSTNAME) has no effect: topics are already stored without the hostname");
+    }
     let schemas = schemas::get_all();
 
-    let session = zenoh::open(args.clone())
+    let config = zenoh::Config::from(args.clone());
+    let hostname = args::session_namespace(&config)?;
+    let session = zenoh::open(config)
         .await
         .map_err(|e| anyhow!("failed to open Zenoh session: {e}"))?;
 
@@ -771,6 +759,7 @@ async fn run() -> Result<()> {
         clock_sync.metadata["synchronized"], clock_sync.metadata["source"]
     );
     out.write_metadata(&clock_sync)?;
+    out.write_metadata(&sink::recording_host(&hostname))?;
 
     let bus = Arc::new(Mutex::new(Bus::new(1)));
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
@@ -793,7 +782,7 @@ async fn run() -> Result<()> {
             warn!("No schema for {topic} (encoding: {encoding}), skipping");
             continue;
         };
-        let channel_id = out.add_topic(&mcap_topic(topic, args.strip_hostname), &format)?;
+        let channel_id = out.add_topic(&mcap_topic(topic), &format)?;
         let frame_duration = frame_duration(cube_frame, topic);
 
         let duration_secs = args.duration();
@@ -836,7 +825,6 @@ async fn run() -> Result<()> {
     if let Some(subscriber) = late_subscriber.flatten() {
         let late = LateTopics::new(
             schemas,
-            args.strip_hostname,
             cube_frame,
             topic_encodings.keys().cloned().collect(),
         );
@@ -1186,22 +1174,13 @@ mod topic_tests {
     }
 
     #[test]
-    fn mcap_topic_no_strip() {
-        assert_eq!(
-            mcap_topic("adis-uav1/flight/imu", false),
-            "/adis-uav1/flight/imu"
-        );
-    }
-
-    #[test]
-    fn mcap_topic_strip_hostname() {
-        assert_eq!(mcap_topic("adis-uav1/flight/imu", true), "/flight/imu");
+    fn mcap_topic_keeps_every_segment() {
+        assert_eq!(mcap_topic("flight/imu/raw"), "/flight/imu/raw");
     }
 
     #[test]
     fn mcap_topic_single_segment() {
-        assert_eq!(mcap_topic("imu", false), "/imu");
-        assert_eq!(mcap_topic("imu", true), "/imu");
+        assert_eq!(mcap_topic("imu"), "/imu");
     }
 }
 
@@ -1392,7 +1371,6 @@ mod late_topic_tests {
     fn late(settled: &[&str]) -> LateTopics {
         LateTopics::new(
             schemas::get_all(),
-            false,
             None,
             settled.iter().map(|t| t.to_string()).collect(),
         )
@@ -1488,19 +1466,18 @@ mod late_topic_tests {
     }
 
     #[test]
-    fn the_hostname_is_stripped_from_a_late_channel() {
+    fn a_late_channel_keeps_every_segment() {
         let mut late = late(&[]);
-        late.strip_hostname = true;
         let mut channel = String::new();
         late.stream(
-            "robot-1/odom",
+            "lidar/odom",
             || "application/cdr;nav_msgs/msg/Odometry".into(),
             |name, _| {
                 channel = name;
                 Some(1)
             },
         );
-        assert_eq!(channel, "/odom");
+        assert_eq!(channel, "/lidar/odom");
     }
 
     #[test]
