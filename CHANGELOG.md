@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `--strip-hostname` (`STRIP_HOSTNAME`) is still accepted but has no effect, and logs a warning when it is set. Topics are already stored without the hostname, and the option removed the first segment of the topic itself: `camera/h264` was stored as `/h264`.
+- `--strip-hostname` (`STRIP_HOSTNAME`) is still accepted, has no effect, and logs a warning when it is set. Topics are stored whole: `camera/h264` is stored as `/camera/h264`, not `/h264`.
 
 ## [1.11.0] - 2026-09-29
 
