@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   publish:
-    uses: EdgeFirstAI/.github/.github/workflows/publish-rust.yml@c7876194b9fe9f7f72daf0efadaf32d7dff1b257  # v2.3.1
+    uses: EdgeFirstAI/.github/.github/workflows/publish-rust.yml@ad2200822d8eaeba41b0da755480d1cbf41563d1  # v5.6.0
     with:
       tag: ${{ inputs.tag }}
       build-workflow: release.yml
