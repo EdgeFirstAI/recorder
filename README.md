@@ -114,6 +114,7 @@ Open the generated `.mcap` file in [Foxglove Studio](https://foxglove.dev/):
 | `--mode` | `MODE` | `peer` | Zenoh mode: `peer`, `client`, `router` |
 | `--connect` | `CONNECT` | | Zenoh endpoints to connect to |
 | `--listen` | `LISTEN` | | Zenoh endpoints to listen on |
+| `--strip-hostname` | `STRIP_HOSTNAME` | | Has no effect: topics are always stored without the hostname |
 | `--no-multicast-scouting` | `NO_MULTICAST_SCOUTING` | | Disable Zenoh multicast discovery |
 
 The recorder shares the device hostname as its Zenoh session namespace, so topic arguments are bare application keys (`camera/h264`, `radar/cube`). A leading `/` is stripped. On the wire those keys appear as `{hostname}/camera/h264`. When no topics are given, discovery records every key in that namespace, and a key that first appears during the recording is added from its first sample. With an explicit topic list, only the listed topics that publish during the discovery timeout are recorded.
@@ -127,6 +128,8 @@ maivin_2025_06_15_14_30_00.mcap
 ```
 
 Each file contains a `clock_sync` MCAP Metadata record describing the time synchronization state when it was opened (chrony tracking or kernel `adjtimex` state). When the wall clock is stepped during a recording, the recorder keeps writing the same file, adds a `clock_step` Metadata record per step, and shows the step on the Foxglove timeline through a `/clock_step` JSON topic. See [ARCHITECTURE.md](ARCHITECTURE.md#clock-steps) for the record layout.
+
+Each file also contains a `recording_host` MCAP Metadata record with the hostname of the system that made the recording. See [ARCHITECTURE.md](ARCHITECTURE.md#recording-host) for the record layout.
 
 ## EdgeFirst Ecosystem
 

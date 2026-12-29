@@ -49,6 +49,8 @@ The clock step and MCAP output tests (`clock::tests`, `sink::tests`, `time_tests
 | MCAP round trip | `clock_step` records indexed in the summary, `/clock_step` JSON messages at `log_time_after`, no channel without steps, records found by a linear scan when the summary is missing |
 | Time helpers | No panic on a pre-epoch clock, the 10 s publish-time skew threshold, `--duration` on elapsed monotonic time |
 
+`tests/recording.rs` runs the recorder against a publisher on `127.0.0.1` with multicast scouting off, and checks the topics and the `recording_host` record of the file it writes.
+
 A real clock step needs `CAP_SYS_TIME` (time namespaces cannot offset `CLOCK_REALTIME`), so it is covered by the on-target scenario below.
 
 ### Running with Coverage
@@ -180,7 +182,7 @@ sudo systemctl start chronyd && sudo chronyc makestep
 Verify:
 
 - The recorder log shows one `Clock step of ...` warning per step and `Saved MCAP ... (2 clock steps)`.
-- `mcap info` reports a single file with `metadata: 3` (one `clock_sync`, two `clock_step`), and `mcap list metadata` lists them.
+- `mcap info` reports a single file with `metadata: 4` (one `clock_sync`, one `recording_host`, two `clock_step`), and `mcap list metadata` lists them.
 - In Foxglove, the `/clock_step` topic shows two messages at the step instants, and the recording still covers the full 60 s of monotonic time.
 - Without steps, no `/clock_step` topic is present.
 

@@ -103,7 +103,7 @@ sequenceDiagram
 
     MAIN->>MCAP: Create file
     MAIN->>MAIN: Start clock-watch thread
-    MAIN->>MCAP: Write clock_sync metadata
+    MAIN->>MCAP: Write clock_sync and recording_host metadata
     MAIN->>MCAP: Register schemas & channels
     MAIN->>MAIN: Spawn per-topic threads
     MAIN->>MCAP: Writer loop (receive & write)
@@ -257,6 +257,17 @@ A file holds one `clock_step` record per step, all with the same name. Readers s
 
 `synchronized` comes from chrony's leap status when chrony answers, and from the kernel `STA_UNSYNC` flag otherwise. Chrony clears `STA_UNSYNC` only when `rtcsync` is enabled and every step sets it again, so the kernel flag alone under-reports synchronization. `chronyc tracking` works unprivileged over 127.0.0.1:323 unless chrony runs with `cmdport 0`.
 
+### Recording Host
+
+One MCAP Metadata record named `recording_host` is written when the file is opened, after `clock_sync`:
+
+| Key | Value |
+|-----|-------|
+| `hostname` | Hostname of the recording system, as used for its Zenoh session namespace: `localhost` when the system hostname is empty or contains `/` |
+| `topic_prefix` | What every recorded topic in the file starts with because of that host. Always the empty string: topics are stored without the hostname (`/camera/h264`) |
+
+Values are strings. Readers should ignore keys they do not know.
+
 ---
 
 ## Key Design Decisions
@@ -290,7 +301,7 @@ A file holds one `clock_step` record per step, all with the same name. Readers s
 | `signal-hook` | Unix signal handling |
 | `chrono` | Timestamp formatting for filenames |
 | `log`, `env_logger` | Logging facade and environment-driven logger |
-| `hostname` | Host name lookup for MCAP filenames |
+| `hostname` | Host name lookup for MCAP filenames, the Zenoh namespace and `recording_host` |
 | `serde_json` | Zenoh configuration JSON5 snippets and `/clock_step` messages |
 | `libc` | `timerfd`, `clock_gettime`, and `adjtimex` for clock step detection |
 | `include_walk` (build-dep) | Compile-time schema discovery |
